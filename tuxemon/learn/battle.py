@@ -27,6 +27,7 @@ from tuxemon.learn.spaces import (
 )
 
 COMBAT_ITEM_MENU = "MainCombatMenuState"
+_ACTIVE_BATTLES: list[BattleLearn] = []
 
 
 class BattleLearn:
@@ -90,6 +91,11 @@ class BattleLearn:
         task: str | None = None,
         reward: str | None = None,
     ) -> dict[str, Any]:
+        try:
+            seed_value = int(seed)
+        except (TypeError, ValueError):
+            return fail("bad_seed", "seed must be an integer")
+
         if task:
             if task not in MATCHUPS:
                 return fail("bad_task", "unknown task '%s'" % task)
@@ -103,12 +109,13 @@ class BattleLearn:
                     "unknown reward '%s'. Known: %s" % (reward, known),
                 )
             self.reward_name = reward
-        else:
+        elif task:
             self.reward_name = str(self.spec["reward"])
 
-        self.seed = int(seed)
+        self.seed = seed_value
         random.seed(self.seed)
         self._boot()
+        self._clear_effects()
         self._build_match()
         self.steps = 0
         self.done = False
@@ -182,6 +189,7 @@ class BattleLearn:
         except (TypeError, ValueError) as exc:
             return fail("bad_action", str(exc))
 
+        replacing = self.awaiting_replacement
         self.last_info_extra = {"action": parsed, "illegal": False}
         applied = self._apply_player_action(parsed)
         if not applied:
@@ -192,12 +200,13 @@ class BattleLearn:
                 return fail("bad_action", "No legal action is available.")
             self._apply_player_action(fallback)
 
-        if not self.awaiting_replacement and not self.done:
-            self._play_turn()
-        elif self.awaiting_replacement and parsed.get("kind") == "swap":
+        if replacing:
             self._after_replacement()
+        elif not self.done:
+            self._play_turn()
 
         self.steps += 1
+        self._drain_effects()
         self._judge_end()
         obs = self.observe()
         reward = score(self.reward_name, self.prev or obs, obs, action)
@@ -218,6 +227,15 @@ class BattleLearn:
             return fail("bad_request", "Send one JSON object per line.")
         cmd = str(req.get("cmd") or "")
         rid = req.get("id")
+        try:
+            out = self._dispatch(cmd, req)
+        except (TypeError, ValueError, KeyError) as exc:
+            out = fail("bad_request", str(exc))
+        if rid is not None and isinstance(out, dict):
+            out["id"] = rid
+        return out
+
+    def _dispatch(self, cmd: str, req: dict[str, Any]) -> dict[str, Any]:
         if cmd == "hello":
             out = self.hello()
         elif cmd == "spaces":
@@ -241,6 +259,7 @@ class BattleLearn:
                     "info": self._info(),
                 }
         elif cmd == "close":
+            self.close()
             out = {"ok": True, "bye": True}
         else:
             out = fail(
@@ -248,9 +267,12 @@ class BattleLearn:
                 "Unknown cmd '%s'. Use hello, spaces, reset, "
                 "step, observe, close." % cmd,
             )
-        if rid is not None and isinstance(out, dict):
-            out["id"] = rid
         return out
+
+    def close(self) -> None:
+        """Drop this battle's event handlers and leftover active effects."""
+        self._unbind_handlers()
+        self._clear_effects()
 
     def _boot(self) -> None:
         from tuxemon.session import local_session
@@ -260,12 +282,51 @@ class BattleLearn:
         self._bind_handlers()
 
     def _bind_handlers(self) -> None:
+        for other in list(_ACTIVE_BATTLES):
+            if other is not self:
+                other._unbind_handlers()
         bus = self.client.event_bus
         if self._handlers_on:
+            if self not in _ACTIVE_BATTLES:
+                _ACTIVE_BATTLES.append(self)
             return
         bus.subscribe("monster_swapped_out", self._on_swapped_out)
         bus.subscribe("monster_swapped_in", self._on_swapped_in)
         self._handlers_on = True
+        _ACTIVE_BATTLES.append(self)
+
+    def _unbind_handlers(self) -> None:
+        if not self._handlers_on or self.client is None:
+            return
+        bus = self.client.event_bus
+        bus.unsubscribe("monster_swapped_out", self._on_swapped_out)
+        bus.unsubscribe("monster_swapped_in", self._on_swapped_in)
+        self._handlers_on = False
+        if self in _ACTIVE_BATTLES:
+            _ACTIVE_BATTLES.remove(self)
+
+    def _clear_effects(self) -> None:
+        if self.client is None:
+            return
+        manager = self.client.active_effect_manager
+        manager.active_techniques.clear()
+        manager.active_items.clear()
+        manager.active_statuses.clear()
+
+    def _drain_effects(self) -> None:
+        if self.client is None or self.session is None:
+            return
+        manager = self.client.active_effect_manager
+        for _ in range(16):
+            pending = (
+                manager.active_techniques
+                or manager.active_items
+                or manager.active_statuses
+            )
+            if not pending:
+                return
+            manager.update(self.session, 1.0)
+        self._clear_effects()
 
     def _on_swapped_out(self, monster: Any) -> None:
         combat = self.client.combat_session
@@ -446,15 +507,15 @@ class BattleLearn:
         before_player = self._party_hp(self.player)
         before_opp = self._party_hp(self.opponent)
         combat.action_queue.sort()
-        ran = False
+        ended = ""
         while not combat.action_queue.is_empty():
             action = combat.action_queue.pop()
-            ran = self._perform(action) or ran
+            ended = self._perform(action) or ended
             self._resolve_faints()
-            if ran or len(combat.players) < 2:
+            if ended or len(combat.players) < 2:
                 break
-        if ran or len(combat.players) < 2:
-            self.outcome = "ran"
+        if ended or len(combat.players) < 2:
+            self.outcome = ended or "ran"
             self.done = True
             self._tally_damage(before_player, before_opp)
             return
@@ -462,7 +523,7 @@ class BattleLearn:
         self._tally_damage(before_player, before_opp)
         self._after_turn_field()
 
-    def _perform(self, action: Any) -> bool:
+    def _perform(self, action: Any) -> str:
         from tuxemon.entity.npc import NPC
         from tuxemon.item.item import Item
         from tuxemon.monster.monster import Monster
@@ -483,18 +544,40 @@ class BattleLearn:
                 and result.success
                 and (ran_away or wiped)
             ):
-                return True
-            return False
+                return "ran"
+            return ""
         if isinstance(method, Item) and isinstance(user, NPC):
-            combat.apply_item(self.session, method, user, target)
-            return False
+            result = combat.apply_item(self.session, method, user, target)
+            category = str(getattr(method.category, "value", method.category))
+            if result.success and category == "capture":
+                self._finish_capture(target)
+                return "captured"
+            return ""
         if isinstance(method, Status):
             from tuxemon.db import EffectPhase
 
             combat.apply_status(
                 self.session, method, target, EffectPhase.PERFORM_STATUS
             )
-        return False
+        return ""
+
+    def _finish_capture(self, target: Any) -> None:
+        combat = self.client.combat_session
+        owner = None
+        try:
+            owner = target.get_owner()
+        except ValueError:
+            owner = None
+        if target in self.opponent.monsters:
+            self.opponent.party.remove_monster(target)
+        if owner is not None and owner is not self.player:
+            combat.field_monsters.remove_npc(owner)
+            combat.remove_player(owner)
+        elif self.opponent in combat.players:
+            combat.field_monsters.remove_npc(self.opponent)
+            combat.remove_player(self.opponent)
+        self.outcome = "captured"
+        self.done = True
 
     def _post_turn(self) -> None:
         combat = self.client.combat_session
@@ -504,14 +587,22 @@ class BattleLearn:
             combat.action_queue.sort()
             while not combat.action_queue.is_empty():
                 action = combat.action_queue.pop()
-                self._perform(action)
+                ended = self._perform(action)
                 self._resolve_faints()
+                if ended:
+                    self.outcome = ended
+                    self.done = True
+                    return
         combat.apply_statuses(self.session)
         combat.action_queue.sort()
         while not combat.action_queue.is_empty():
             action = combat.action_queue.pop()
-            self._perform(action)
+            ended = self._perform(action)
             self._resolve_faints()
+            if ended:
+                self.outcome = ended
+                self.done = True
+                return
 
     def _resolve_faints(self) -> None:
         from tuxemon.db import EffectPhase
@@ -557,7 +648,7 @@ class BattleLearn:
             self._open_decision()
 
     def _judge_end(self) -> None:
-        if self.outcome == "ran":
+        if self.outcome in {"ran", "captured"}:
             self.done = True
             return
         if self.opponent.party.is_fainted:

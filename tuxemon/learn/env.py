@@ -120,6 +120,8 @@ class TuxemonLearnEnv(_base()):
         self._ensure()
         if np is not None and isinstance(action, np.ndarray):
             action = action.tolist()
+        elif np is not None and isinstance(action, np.generic):
+            action = action.item()
         if (
             self.discrete
             and isinstance(action, (list, tuple))
@@ -151,4 +153,6 @@ class TuxemonLearnEnv(_base()):
         if self.client:
             self.client.close()
             self.client = None
+        if self.battle is not None:
+            self.battle.close()
         self.battle = None

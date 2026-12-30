@@ -150,7 +150,13 @@ def test_greedy_episode_reaches_an_outcome():
         steps += 1
     assert steps > 0
     assert reply["done"] or reply["truncated"]
-    assert reply["info"]["outcome"] in {"won", "lost", "ran", "timeout"}
+    assert reply["info"]["outcome"] in {
+        "won",
+        "lost",
+        "ran",
+        "timeout",
+        "captured",
+    }
 
 
 def test_tcp_bridge_hello_reset_and_step():
@@ -181,3 +187,114 @@ def test_tcp_bridge_hello_reset_and_step():
         if client is not None:
             client.close()
         server.stop()
+
+
+def test_replacement_after_a_faint_does_not_grant_a_free_attack():
+    env = BattleLearn()
+    env.reset(seed=1)
+    env.player.monsters[0].current_hp = 0
+    env._resolve_faints()
+    env._after_turn_field()
+    bench = env.player.monsters[1]
+    before = bench.current_hp
+    reply = env.step({"kind": "swap", "slot": 1})
+    assert reply["ok"] is True
+    assert reply["obs"]["player"]["active"]["slug"] == "bamboon"
+    assert bench.current_hp == before
+    env.close()
+
+
+def test_closing_an_env_unsubscribes_swap_handlers():
+    first = TuxemonLearnEnv()
+    first.reset(seed=1)
+    first.close()
+    second = TuxemonLearnEnv()
+    second.reset(seed=2)
+    second.step({"kind": "swap", "slot": 1})
+    field = second.battle.client.combat_session.field_monsters.get_monsters(
+        second.battle.player
+    )
+    assert [monster.slug for monster in field] == ["bamboon"]
+    second.close()
+
+
+def test_successful_capture_ends_the_wild_battle():
+    from unittest.mock import patch
+
+    env = BattleLearn(task="wild_rockitten")
+    env.reset(seed=1, task="wild_rockitten")
+    with patch("tuxemon.formula.capture", return_value=(True, 1)):
+        reply = env.step({"kind": "item", "item": "tuxeball"})
+    assert reply["ok"] is True
+    assert reply["done"] is True
+    assert reply["info"]["outcome"] == "captured"
+    assert not env.opponent.monsters
+    env.close()
+
+
+def test_numpy_scalar_action_is_accepted():
+    import numpy as np
+
+    env = TuxemonLearnEnv()
+    env.reset(seed=1)
+    _obs, reward, terminated, truncated, info = env.step(np.int64(0))
+    assert isinstance(reward, float)
+    assert terminated in (True, False)
+    assert truncated in (True, False)
+    assert info["obs_json"]["turn"] >= 1
+    env.close()
+
+
+def test_reset_keeps_the_configured_reward():
+    env = BattleLearn(reward="damage")
+    reply = env.reset(seed=1)
+    assert env.reward_name == "damage"
+    assert reply["info"]["reward"] == "damage"
+    env.close()
+
+
+def test_invalid_seed_returns_an_error_and_keeps_the_server_alive():
+    env = BattleLearn()
+    reply = env.handle({"cmd": "reset", "seed": "invalid"})
+    assert reply["ok"] is False
+    assert reply["error"]["code"] == "bad_seed"
+
+    port = _free_port()
+    server = LearnServer(port=port, task="starter_duel")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = None
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                client = LearnClient(port=port, connect_timeout=1.0)
+                break
+            except Exception:
+                time.sleep(0.1)
+        assert client is not None
+        bad = client.reset(seed="invalid")
+        assert bad["ok"] is False
+        good = client.reset(seed=3)
+        assert good["ok"] is True
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()
+
+
+def test_active_effects_do_not_accumulate_across_episodes():
+    env = BattleLearn()
+    env.reset(seed=1)
+    env.step(0)
+    env.step(0)
+    manager = env.client.active_effect_manager
+    env.reset(seed=2)
+    assert manager.active_techniques == []
+    assert manager.active_items == []
+    assert manager.active_statuses == []
+    env.step(0)
+    env.close()
+    assert manager.active_techniques == []
+    assert manager.active_items == []
+    assert manager.active_statuses == []

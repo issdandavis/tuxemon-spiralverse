@@ -34,7 +34,7 @@ def win_loss(
     del prev, action
     outcome = _outcome(obs)
     reward = -STEP_COST
-    if outcome == "won":
+    if outcome in {"won", "captured"}:
         reward += WIN_BONUS
     elif outcome in {"lost", "ran"}:
         reward -= LOSS_PENALTY

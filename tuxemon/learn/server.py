@@ -79,7 +79,10 @@ class LearnServer:
                         encode(fail("bad_json", "That line is not JSON."))
                     )
                     continue
-                out = self.env.handle(req)
+                try:
+                    out = self.env.handle(req)
+                except Exception as exc:
+                    out = fail("bad_request", str(exc))
                 conn.sendall(encode(out))
                 if isinstance(req, dict) and str(req.get("cmd") or "") == (
                     "close"

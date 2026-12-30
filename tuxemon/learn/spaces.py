@@ -105,7 +105,14 @@ def action_of(action: Any) -> dict[str, Any]:
         raise ValueError("action is required")
     if isinstance(action, bool):
         raise ValueError("action must not be a boolean")
-    if isinstance(action, (int, float)):
+    if not isinstance(action, (int, float, dict, list, tuple, str)):
+        item = getattr(action, "item", None)
+        if callable(item):
+            try:
+                action = item()
+            except (TypeError, ValueError):
+                pass
+    if isinstance(action, (int, float)) and not isinstance(action, bool):
         return _from_discrete(int(action))
     if isinstance(action, dict):
         if "discrete" in action:
