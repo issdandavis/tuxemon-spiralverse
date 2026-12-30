@@ -308,6 +308,24 @@ Check out the
 for all the available actions and conditions for use with `action` and `test`!
 
 
+Learn bridge
+------------
+
+Any AI can train on Tuxemon battles through the learn bridge
+(`whbt-learn/1`): reset an episode, send an action, read the observation
+and the reward. Normal play is unchanged unless you start the bridge.
+
+```shell
+python -m tuxemon.learn --port 8870 --task starter_duel
+python -m tuxemon.learn.examples.greedy_battle
+```
+
+On Windows use `py -3` in place of `python`. Connect a model, pick a
+reward, and read the JSON protocol in
+[tuxemon/learn/README.md](tuxemon/learn/README.md).
+
+
+
 Building
 --------
 
