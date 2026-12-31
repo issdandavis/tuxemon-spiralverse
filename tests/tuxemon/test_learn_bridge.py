@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0
 # Copyright (c) 2014-2026 William Edwards <shadowapex@gmail.com>, Benjamin Bean <superman2k5@gmail.com>
 import socket
+import struct
 import threading
 import time
 
+import pytest
+
+from tuxemon.database.runtime import db
+from tuxemon.element import Element, ElementTypesHandler
+from tuxemon.learn import bootstrap
 from tuxemon.learn.battle import BattleLearn
 from tuxemon.learn.client import LearnClient
 from tuxemon.learn.env import TuxemonLearnEnv
@@ -11,6 +17,35 @@ from tuxemon.learn.protocol import PROTOCOL
 from tuxemon.learn.rewards import score
 from tuxemon.learn.server import LearnServer
 from tuxemon.learn.spaces import DISCRETE_N, VECTOR_NAMES
+from tuxemon.shape import Shape
+from tuxemon.taste import Taste
+from tuxemon.terrain import Terrain
+from tuxemon.weather import Weather
+
+_CACHES = (
+    (Element, "_elements"),
+    (ElementTypesHandler, "_multiplier_cache"),
+    (Shape, "_shapes"),
+    (Taste, "_tastes"),
+    (Terrain, "_terrains"),
+    (Weather, "_weathers"),
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _own_game_data():
+    """Load the real game data for these tests, and hand back what was there.
+
+    The bridge fills the shared database and caches. Other tests expect them
+    to be empty, or leave fakes in them that would change a seeded battle.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        for table in db.database:
+            patch.setitem(db.database, table, {})
+        for owner, name in _CACHES:
+            patch.setattr(owner, name, {})
+        patch.setattr(bootstrap, "_READY", False)
+        yield
 
 
 def _free_port() -> int:
@@ -298,3 +333,37 @@ def test_active_effects_do_not_accumulate_across_episodes():
     assert manager.active_techniques == []
     assert manager.active_items == []
     assert manager.active_statuses == []
+
+
+def test_dropped_client_does_not_stop_the_server():
+    port = _free_port()
+    server = LearnServer(port=port, task="starter_duel")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = None
+    try:
+        dropped = None
+        deadline = time.time() + 20
+        while dropped is None and time.time() < deadline:
+            try:
+                dropped = socket.create_connection(
+                    ("127.0.0.1", port), timeout=5
+                )
+            except OSError:
+                time.sleep(0.1)
+        assert dropped is not None
+        # Linger 0 makes close() send a TCP reset instead of a clean goodbye.
+        dropped.setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )
+        dropped.sendall(b'{"cmd":"hello"}\n')
+        assert dropped.recv(4096)
+        dropped.close()
+
+        client = LearnClient(port=port, connect_timeout=5.0)
+        assert client.hello()["protocol"] == PROTOCOL
+        assert thread.is_alive()
+    finally:
+        if client is not None:
+            client.close()
+        server.stop()

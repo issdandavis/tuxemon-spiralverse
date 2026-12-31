@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import socket
 import threading
 
 from tuxemon.learn.battle import BattleLearn
 from tuxemon.learn.protocol import DEFAULT_PORT, PROTOCOL, encode, fail
+
+logger = logging.getLogger(__name__)
 
 
 class LearnServer:
@@ -48,6 +51,9 @@ class LearnServer:
                 break
             try:
                 self._talk(conn)
+            except OSError as exc:
+                # A client that drops mid-episode must not stop the bridge.
+                logger.info("Learn client dropped: %s", exc)
             finally:
                 conn.close()
         self._sock.close()
