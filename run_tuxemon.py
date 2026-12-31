@@ -15,7 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 def build_parser() -> ArgumentParser:
-    parser = ArgumentParser(description="Start the Tuxemon game or headless server.")
+    parser = ArgumentParser(
+        description="Start the Tuxemon game or headless server."
+    )
 
     parser.add_argument(
         "-m",
@@ -47,6 +49,30 @@ def build_parser() -> ArgumentParser:
         action="store_true",
         default=False,
         help="Run in headless mode (no graphical interface).",
+    )
+    parser.add_argument(
+        "--learn-bridge",
+        action="store_true",
+        default=False,
+        help="Start the learn bridge instead of the normal game.",
+    )
+    parser.add_argument(
+        "--learn-port",
+        type=int,
+        default=8870,
+        help="TCP port for the learn bridge (127.0.0.1 only).",
+    )
+    parser.add_argument(
+        "--learn-task",
+        type=str,
+        default="starter_duel",
+        help="Matchup name for the learn bridge.",
+    )
+    parser.add_argument(
+        "--learn-reward",
+        type=str,
+        default=None,
+        help="Reward name for the learn bridge.",
     )
 
     return parser
@@ -112,6 +138,16 @@ def handle_fatal_error(e: Exception) -> None:
 
 def launch_game(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.learn_bridge:
+        from tuxemon.learn.server import serve
+
+        serve(
+            port=args.learn_port,
+            task=args.learn_task,
+            reward=args.learn_reward,
+        )
+        return
+
     platform = "headless" if args.headless else "pygame"
     context = init_display(platform)
 
@@ -125,7 +161,9 @@ def launch_game(argv: list[str] | None = None) -> None:
         if args.headless:
             tuxemon_main.headless(config=config, context=context)
         else:
-            tuxemon_main.main(config=config, context=context, load_slot=args.slot)
+            tuxemon_main.main(
+                config=config, context=context, load_slot=args.slot
+            )
 
     except Exception as e:
         handle_fatal_error(e)
